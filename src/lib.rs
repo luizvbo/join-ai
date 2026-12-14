@@ -25,6 +25,10 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
 /// Handles the logic for the 'join' command.
 /// This function orchestrates the file finding and processing steps.
 fn run_join(args: JoinArgs) -> anyhow::Result<()> {
+    if args.sort == Some(cli::SortBy::Tokens) && !args.tokens {
+        anyhow::bail!("--sort tokens requires --tokens");
+    }
+
     // --- 1. Log the configuration for user feedback ---
     println!(
         "Processing files in folder: {}",
@@ -54,12 +58,17 @@ fn run_join(args: JoinArgs) -> anyhow::Result<()> {
 
     // --- 4. Process the files found by the walker ---
     // The processor reads each file and appends its content to the output file.
-    processor::process_files(receiver, &args.output_file)?;
+    let collect_stats = args.stats || args.tokens;
+    let stats = processor::process_files(receiver, &args.output_file, collect_stats, args.tokens)?;
 
     println!(
         "Files have been processed and written to {}",
         args.output_file.display()
     );
+
+    if collect_stats {
+        stats.print(args.tokens, args.sort);
+    }
 
     Ok(())
 }
@@ -85,6 +94,9 @@ mod tests {
             max_depth: None,
             hidden: false,
             no_follow: true,
+            stats: false,
+            tokens: false,
+            sort: None,
         }
     }
 
@@ -252,6 +264,20 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that `--sort tokens` is rejected when token counting is not enabled.
+    #[test]
+    fn test_sort_tokens_requires_tokens_flag() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let output_file = dir.path().join("output.txt");
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.sort = Some(cli::SortBy::Tokens);
+
+        assert!(run(Commands::Join(args)).is_err());
+        assert!(!output_file.exists());
+
+        Ok(())
+    }
+
     // --- New Tests for Exclude Functionality ---
 
     /// Verifies that a folder pattern (e.g., "target/") excludes all its contents.
@@ -356,6 +382,70 @@ mod tests {
         assert!(result.contains("main.rs"));
         assert!(result.contains("README.md"));
         assert!(!result.contains("config.rs"));
+
+        Ok(())
+    }
+
+    /// Verifies that per-file line and byte statistics are collected without tokens.
+    #[test]
+    fn test_file_statistics() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("first.txt").write_str("line one\nline two\n")?;
+        dir.child("second.txt").write_str("single line")?;
+
+        let output_file = dir.path().join("output.txt");
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.stats = true;
+
+        let receiver = walker::find_files(&args)?;
+        let stats = processor::process_files(receiver, &output_file, true, false)?;
+
+        assert_eq!(stats.files.len(), 2);
+        let total_lines: usize = stats.files.iter().map(|f| f.lines).sum();
+        assert_eq!(total_lines, 3);
+        assert!(stats.files.iter().all(|f| f.tokens.is_none()));
+        assert!(stats.output_tokens.is_none());
+
+        Ok(())
+    }
+
+    /// Verifies that token counts are collected for files and for the complete output.
+    #[test]
+    fn test_token_statistics() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("example.txt").write_str("Hello world\n")?;
+
+        let output_file = dir.path().join("output.txt");
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.tokens = true;
+
+        let receiver = walker::find_files(&args)?;
+        let stats = processor::process_files(receiver, &output_file, true, true)?;
+
+        assert_eq!(stats.files.len(), 1);
+        let file = &stats.files[0];
+        assert_eq!(file.lines, 1);
+        assert!(file.tokens.unwrap() > 0);
+        assert!(stats.output_tokens.unwrap() > file.tokens.unwrap());
+
+        Ok(())
+    }
+
+    /// Verifies that binary files are excluded from the statistics report.
+    #[test]
+    fn test_statistics_exclude_binary_files() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("valid.txt").write_str("hello\n")?;
+        dir.child("binary.bin").write_binary(&[65, 0, 66])?;
+
+        let output_file = dir.path().join("output.txt");
+        let args = get_test_args(dir.path(), &output_file);
+
+        let receiver = walker::find_files(&args)?;
+        let stats = processor::process_files(receiver, &output_file, true, false)?;
+
+        assert_eq!(stats.files.len(), 1);
+        assert!(stats.files[0].path.ends_with("valid.txt"));
 
         Ok(())
     }
