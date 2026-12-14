@@ -1,7 +1,31 @@
 use crate::cli::JoinArgs;
 use ignore::{WalkBuilder, WalkState};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc;
+
+/// Returns an absolute path with `.` and `..` components resolved, without touching the
+/// filesystem. This lets `./out.txt` and `out.txt` compare equal even if `out.txt` does not
+/// exist yet.
+fn normalize_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    Ok(normalized)
+}
 
 /// This module is responsible for efficiently finding all files that match the
 /// user's criteria using the `ignore` crate, which is excellent at respecting
@@ -62,7 +86,7 @@ pub fn find_files(args: &JoinArgs) -> anyhow::Result<mpsc::Receiver<PathBuf>> {
 
     // --- 3. Run the walker in parallel ---
     let walker = walker_builder.build_parallel();
-    let output_file_path = args.output_file.clone();
+    let output_file_path = normalize_path(&args.output_file)?;
 
     // The `run` method spawns a thread pool to perform the walk.
     // We provide a closure that builds a "move closure" for each thread.
@@ -76,7 +100,10 @@ pub fn find_files(args: &JoinArgs) -> anyhow::Result<mpsc::Receiver<PathBuf>> {
             if let Ok(entry) = result {
                 let path = entry.path();
                 // Skip directories and the application's own output file.
-                if path.is_dir() || path == output_file_path {
+                if path.is_dir() {
+                    return WalkState::Continue;
+                }
+                if normalize_path(path).ok().as_ref() == Some(&output_file_path) {
                     return WalkState::Continue;
                 }
 
@@ -93,4 +120,19 @@ pub fn find_files(args: &JoinArgs) -> anyhow::Result<mpsc::Receiver<PathBuf>> {
 
     // Return the receiver end of the channel to the caller.
     Ok(rx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that `./out.txt` and `out.txt` resolve to the same path, so the output file
+    /// is excluded regardless of how the walker spelled it.
+    #[test]
+    fn test_normalize_path_matches_dot_prefixed_and_parent_paths() -> io::Result<()> {
+        let plain = normalize_path(Path::new("out.txt"))?;
+        assert_eq!(normalize_path(Path::new("./out.txt"))?, plain);
+        assert_eq!(normalize_path(Path::new("src/../out.txt"))?, plain);
+        Ok(())
+    }
 }

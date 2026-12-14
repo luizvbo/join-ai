@@ -1,7 +1,7 @@
 # Join-AI
 
 A CLI tool to intelligently find and concatenate files into a single text file,
-perfect for creating context for GenAI models like GPT and Gemini.
+perfect for creating context for Gen AI models like GPT and Gemini.
 
 Tired of manually copying and pasting code into a prompt? `join-ai`
 automates the process of gathering all relevant source files into one neatly
@@ -15,6 +15,8 @@ formatted file, ready for analysis.
 - **Smart Content Detection**: Automatically detects and skips binary files to
   keep your context clean.
 - **Configurable**: Control search depth, follow symlinks, and more.
+- **Context Statistics**: Use `--stats` to see the lines and size of each
+  included file, and `--tokens` to add o200k_base token counts.
 - **Fast**: Built in Rust with a parallel file walker for excellent
   performance.
 - **Easy to Use**: Simple and intuitive command-line interface inspired by
@@ -60,8 +62,8 @@ join-ai <COMMAND>
 
 ### Commands
 
--   `join`: Concatenate files from a directory into a single output file.
--   `update`: Check for new releases and update the application (not yet implemented).
+- `join`: Concatenate files from a directory into a single output file.
+- `update`: Check for new releases and update the application (not yet implemented).
 
 ### Examples
 
@@ -77,10 +79,30 @@ join-ai join . --output all-code.txt
 join-ai join . -p "*.rs" -p "*.md"
 ```
 
+**Show per-file statistics (lines and size):**
+
+```sh
+join-ai join . --stats
+```
+
+**Show per-file statistics including token counts:**
+
+```sh
+join-ai join . --stats --tokens
+```
+
+**Sort the statistics report by path, size, or tokens (`--sort tokens` requires `--tokens`):**
+
+```sh
+join-ai join . --stats --tokens --sort path
+```
+
+By default, the statistics are sorted by token count when `--tokens` is set, and by size otherwise.
+
 **Check for updates:**
+
 ```sh
 join-ai update
-```
 ```
 
 ## Command-Line Options
