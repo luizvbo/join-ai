@@ -2,15 +2,59 @@ name: Release
 
 on:
   release:
-    types: [created]
+    types: [published]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
+  validate:
+    name: Validate Release
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          CRATE_VERSION=$(cargo metadata \
+            --no-deps \
+            --format-version 1 \
+            | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name'] == 'join-ai'))")
+
+          EXPECTED_TAG="v${CRATE_VERSION}"
+
+          if [ "$RELEASE_TAG" != "$EXPECTED_TAG" ]; then
+            echo "Release tag $RELEASE_TAG does not match $EXPECTED_TAG"
+            exit 1
+          fi
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Validate crate package
+        run: cargo package --locked
+
   create-release-artifacts:
     name: Build Release Artifacts
-    if: startsWith(github.event.release.tag_name, 'v')
+    needs: validate
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -28,11 +72,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Setup cross-compilation for Linux aarch64
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -41,7 +92,7 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Build binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
 
@@ -61,35 +112,57 @@ jobs:
 
           # Set the asset path for finding the local file
           echo "ASSET_PATH=./${ARTIFACT_FILENAME}" >> $GITHUB_ENV
-          # Set a clean asset name for the release upload
-          echo "ASSET_NAME=${ARTIFACT_FILENAME}" >> $GITHUB_ENV
+
+      - name: Smoke test native binary
+        if: |
+          matrix.target == 'x86_64-unknown-linux-gnu' ||
+          matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        run: |
+          "${{ env.ASSET_PATH }}" --version
+          "${{ env.ASSET_PATH }}" --help
 
       - name: Upload Release Asset
-        uses: actions/upload-release-asset@v1
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ github.event.release.upload_url }}
-          asset_path: ${{ env.ASSET_PATH }}
-          asset_name: ${{ env.ASSET_NAME }}
-          asset_content_type: application/octet-stream
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload \
+            "${{ github.event.release.tag_name }}" \
+            "${{ env.ASSET_PATH }}" \
+            --repo "${{ github.repository }}"
 
   publish-to-crates:
     name: Publish to crates.io
     needs: create-release-artifacts
-    if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Dry-run publish to crates.io (Pre-release)
         if: github.event.release.prerelease
-        run: cargo publish --token ${{ secrets.CARGO_API_TOKEN }} --dry-run
+        run: cargo publish --locked --dry-run
+
+      - name: Authenticate to crates.io
+        id: auth
+        if: "!github.event.release.prerelease"
+        uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish to crates.io (Full Release)
         if: "!github.event.release.prerelease"
-        run: cargo publish --token ${{ secrets.CARGO_API_TOKEN }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked
