@@ -1,10 +1,10 @@
-use clap::{Args as ClapArgs, ColorChoice, Parser, Subcommand, ValueEnum};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// A CLI application to traverse files in a folder and concatenate them
 /// into a single text file, suitable for GenAI model input.
 #[derive(Parser, Debug, Clone)]
-#[command(author, version, about, long_about = None, color = ColorChoice::Always)]
+#[command(author, version, about, long_about = None)]
 pub struct Cli {
     /// The subcommand to execute (e.g., 'join' or 'update').
     #[command(subcommand)]
@@ -43,7 +43,7 @@ pub struct JoinArgs {
     pub output_file: PathBuf,
 
     /// Glob patterns for files to *include*. Can be specified multiple times.
-    /// If not provided, all files are considered (subject to exclusions).
+    /// If not provided, all files are considered (subject to ignore rules and exclusions).
     /// Example: -p "*.rs" -p "*.md"
     #[arg(short = 'p', long, action = clap::ArgAction::Append, value_name = "PATTERN")]
     pub patterns: Option<Vec<String>>,
@@ -54,7 +54,7 @@ pub struct JoinArgs {
     #[arg(short = 'x', long, action = clap::ArgAction::Append, value_name = "PATTERN")]
     pub exclude: Option<Vec<String>>,
 
-    /// If set, the output file will be deleted before writing new content.
+    /// Allow an existing output file to be replaced.
     #[arg(short, long)]
     pub clear_file: bool,
 
@@ -67,9 +67,9 @@ pub struct JoinArgs {
     #[arg(long)]
     pub hidden: bool,
 
-    /// If set to false, the walker will follow symbolic links. Defaults to true (no-follow).
-    #[arg(long, default_value_t = true)]
-    pub no_follow: bool,
+    /// If set, the walker will follow symbolic links.
+    #[arg(long)]
+    pub follow_links: bool,
 
     /// Print statistics about the files included in the output.
     #[arg(long)]
@@ -112,7 +112,7 @@ mod tests {
                 assert!(join_args.patterns.is_none());
                 assert!(join_args.exclude.is_none());
                 assert!(join_args.max_depth.is_none());
-                assert!(join_args.no_follow); // Default is true
+                assert!(!join_args.follow_links);
                 assert!(!join_args.stats);
                 assert!(!join_args.tokens);
             }
@@ -142,6 +142,7 @@ mod tests {
             "--max-depth",
             "10",
             "--hidden",
+            "--follow-links",
             "--stats",
             "--tokens",
         ];
@@ -162,7 +163,7 @@ mod tests {
                 );
                 assert_eq!(join_args.max_depth, Some(10));
                 assert!(join_args.hidden);
-                assert!(join_args.no_follow);
+                assert!(join_args.follow_links);
                 assert!(join_args.stats);
                 assert!(join_args.tokens);
             }
