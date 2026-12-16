@@ -39,3 +39,6 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Test installer error handling
+        run: sh tests/installer.sh

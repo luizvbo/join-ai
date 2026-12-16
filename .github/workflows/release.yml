@@ -116,11 +116,22 @@ jobs:
       - name: Smoke test native binary
         if: |
           matrix.target == 'x86_64-unknown-linux-gnu' ||
+          (matrix.target == 'x86_64-apple-darwin' && runner.arch == 'X64') ||
+          (matrix.target == 'aarch64-apple-darwin' && runner.arch == 'ARM64') ||
           matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         run: |
           "${{ env.ASSET_PATH }}" --version
           "${{ env.ASSET_PATH }}" --help
+
+          mkdir -p "smoke work/input"
+          printf 'include-line\n' > "smoke work/input/include.txt"
+          printf 'exclude-line\n' > "smoke work/input/excluded.txt"
+          "${{ env.ASSET_PATH }}" join "smoke work/input" \
+            --output-file "smoke work/output.txt" \
+            --exclude "excluded.txt"
+          grep -q 'include-line' "smoke work/output.txt"
+          ! grep -q 'exclude-line' "smoke work/output.txt"
 
       - name: Upload Release Asset
         shell: bash

@@ -11,14 +11,15 @@ formatted file, ready for analysis.
 
 - **Recursive File Search**: Traverses directories to find all matching files.
 - **Powerful Filtering**: Include files using glob patterns (`-p "*.rs"`) and
-  exclude specific folders (`-e target`), extensions, and hidden files.
-- **Smart Content Detection**: Automatically detects and skips binary files to
-  keep your context clean.
-- **Configurable**: Control search depth, follow symlinks, and more.
+  exclude specific folders (`-x target/`), extensions, and hidden files.
+- **Git-aware**: Respects `.gitignore` rules in Git repositories.
+- **Smart Content Detection**: Automatically detects and skips binary and
+  non-UTF-8 files to keep your context clean.
+- **Configurable**: Control search depth, follow symlinks with `--follow-links`,
+  and more.
 - **Context Statistics**: Use `--stats` to see the lines and size of each
   included file, and `--tokens` to add o200k_base token counts.
-- **Fast**: Built in Rust with a parallel file walker for excellent
-  performance.
+- **Fast**: Built in Rust for excellent performance.
 - **Easy to Use**: Simple and intuitive command-line interface inspired by
   modern CLI tools.
 
@@ -70,7 +71,7 @@ join-ai <COMMAND>
 **Concatenate all files in the current directory:**
 
 ```sh
-join-ai join . --output all-code.txt
+join-ai join . -o all-code.txt
 ```
 
 **Concatenate only Rust (`.rs`) and Markdown (`.md`) files:**
@@ -98,6 +99,9 @@ join-ai join . --stats --tokens --sort path
 ```
 
 By default, the statistics are sorted by token count when `--tokens` is set, and by size otherwise.
+
+By default, `join-ai` refuses to replace an existing output file. Pass
+`--clear-file` when replacing a previous bundle is intended.
 
 **Check for updates:**
 

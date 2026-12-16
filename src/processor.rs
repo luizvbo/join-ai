@@ -1,8 +1,10 @@
 use crate::cli::SortBy;
-use std::fs::{self, File};
+use crate::walker::normalize_path;
+use anyhow::Context;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 use tiktoken_rs::o200k_base_singleton;
 
 /// Statistics for a single included file.
@@ -45,6 +47,19 @@ impl ProcessingStats {
             }),
         }
         files
+    }
+
+    fn largest_contributor(&self, show_tokens: bool) -> Option<&FileStats> {
+        let metric = |file: &FileStats| {
+            if show_tokens {
+                file.tokens.unwrap_or(0)
+            } else {
+                file.bytes
+            }
+        };
+        self.files
+            .iter()
+            .max_by(|a, b| metric(a).cmp(&metric(b)).then_with(|| b.path.cmp(&a.path)))
     }
 
     /// Sorts the statistics report.
@@ -131,7 +146,7 @@ impl ProcessingStats {
                 println!("Complete output tokens: {output_tokens}");
             }
         }
-        if let Some(largest) = files.first() {
+        if let Some(largest) = self.largest_contributor(show_tokens) {
             println!("Largest contributor: {}", largest.path.display());
         }
     }
@@ -170,84 +185,150 @@ fn count_tokens_in(text: &str) -> usize {
         .len()
 }
 
+fn validate_output_path(output_file_path: &Path, clear_file: bool) -> anyhow::Result<()> {
+    match fs::symlink_metadata(output_file_path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                anyhow::bail!(
+                    "output file '{}' must not be a symbolic link",
+                    output_file_path.display()
+                );
+            }
+            if file_type.is_dir() {
+                anyhow::bail!(
+                    "output file '{}' is a directory",
+                    output_file_path.display()
+                );
+            }
+            if !file_type.is_file() {
+                anyhow::bail!(
+                    "output file '{}' is not a regular file",
+                    output_file_path.display()
+                );
+            }
+            if !clear_file {
+                anyhow::bail!(
+                    "output file '{}' already exists; use --clear-file to replace it",
+                    output_file_path.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect output file '{}'",
+                    output_file_path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 /// This module handles the processing of files. It receives file paths from the
 /// walker, reads their content, and writes it to the final output file.
 ///
 /// # Arguments
-/// * `rx` - The receiver end of a channel, which provides `PathBuf`s from the walker.
+/// * `files` - An iterator providing file paths or walk errors.
 /// * `output_file_path` - The path to the file where content should be written.
+/// * `clear_file` - Whether an existing output file may be replaced.
 /// * `collect_stats` - Whether to collect per-file statistics while processing.
 /// * `count_tokens` - Whether to count tokens (implies statistics are useful).
-pub fn process_files(
-    rx: mpsc::Receiver<PathBuf>,
-    output_file_path: &PathBuf,
+pub fn process_files<I>(
+    files: I,
+    output_file_path: &Path,
+    clear_file: bool,
     collect_stats: bool,
     count_tokens: bool,
-) -> anyhow::Result<ProcessingStats> {
-    // Create or truncate the output file, making it ready for writing.
-    let mut output_file = File::create(output_file_path)?;
+) -> anyhow::Result<ProcessingStats>
+where
+    I: IntoIterator<Item = anyhow::Result<PathBuf>>,
+{
+    validate_output_path(output_file_path, clear_file)?;
+
+    let output_parent = output_file_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp_output = NamedTempFile::new_in(output_parent).with_context(|| {
+        format!(
+            "failed to create a temporary output file in '{}'",
+            output_parent.display()
+        )
+    })?;
+    let temp_output_path = normalize_path(temp_output.path())?;
+    let final_output_path = normalize_path(output_file_path)?;
     let mut stats = ProcessingStats::default();
 
-    // Iterate over every file path sent by the walker.
-    // This loop will block until the channel is empty and the sender is dropped.
-    for path in rx {
-        match fs::read(&path) {
-            Ok(contents) => {
-                // A simple and robust way to detect binary files is to check for the NUL byte,
-                // which is common in compiled files but rare in text files.
-                if contents.contains(&0) {
-                    println!("Skipping binary file: {}", path.display());
-                    continue; // Skip to the next file.
-                }
+    for result in files {
+        let path = result?;
+        let normalized_path = normalize_path(&path)?;
+        if normalized_path == temp_output_path || normalized_path == final_output_path {
+            continue;
+        }
 
-                // Write a header comment to delineate files in the concatenated output.
-                writeln!(output_file, "// FILE: {}", path.display())?;
-                // Write the actual content of the file.
-                output_file.write_all(&contents)?;
-                // Add a newline for spacing between files.
-                writeln!(output_file)?;
+        let contents =
+            fs::read(&path).with_context(|| format!("failed to read file '{}'", path.display()))?;
 
-                if collect_stats {
-                    // Non-UTF-8 files are still counted by lines and bytes, but not tokenized.
-                    let tokens = if count_tokens {
-                        match std::str::from_utf8(&contents) {
-                            Ok(text) => Some(count_tokens_in(text)),
-                            Err(_) => {
-                                eprintln!("Cannot tokenize non-UTF-8 file: {}", path.display());
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
+        // A simple and robust way to detect binary files is to check for the NUL byte,
+        // which is common in compiled files but rare in text files.
+        if contents.contains(&0) {
+            println!("Skipping binary file: {}", path.display());
+            continue;
+        }
 
-                    stats.files.push(FileStats {
-                        path,
-                        lines: count_lines(&contents),
-                        bytes: contents.len(),
-                        tokens,
-                    });
-                }
+        let text = match std::str::from_utf8(&contents) {
+            Ok(text) => text,
+            Err(_) => {
+                println!("Skipping non-UTF-8 file: {}", path.display());
+                continue;
             }
-            Err(e) => {
-                // It's possible to encounter files that can't be read (e.g., system pipes,
-                // broken symlinks). We log these errors but don't stop the process.
-                if e.kind() != io::ErrorKind::InvalidData {
-                    eprintln!("Failed to read file {}: {}", path.display(), e);
-                }
-            }
+        };
+
+        // Write a header comment to delineate files in the concatenated output.
+        writeln!(temp_output, "// FILE: {}", path.display())?;
+        // Write the actual content of the file.
+        temp_output.write_all(&contents)?;
+        // Add a newline for spacing between files.
+        writeln!(temp_output)?;
+
+        if collect_stats {
+            stats.files.push(FileStats {
+                path,
+                lines: count_lines(&contents),
+                bytes: contents.len(),
+                tokens: count_tokens.then(|| count_tokens_in(text)),
+            });
         }
     }
 
-    output_file.flush()?;
+    temp_output.flush()?;
 
     // Tokenize the complete generated document as well, including file headers and separators.
     if count_tokens {
-        let output = fs::read(output_file_path)?;
-        if let Ok(text) = std::str::from_utf8(&output) {
-            stats.output_tokens = Some(count_tokens_in(text));
-        }
+        let output = fs::read(temp_output.path()).with_context(|| {
+            format!(
+                "failed to read temporary output file '{}'",
+                temp_output.path().display()
+            )
+        })?;
+        let text = std::str::from_utf8(&output).context("generated output is not valid UTF-8")?;
+        stats.output_tokens = Some(count_tokens_in(text));
     }
+
+    let result = if clear_file {
+        temp_output.persist(output_file_path)
+    } else {
+        temp_output.persist_noclobber(output_file_path)
+    };
+    result.map_err(io::Error::from).with_context(|| {
+        format!(
+            "failed to write output file '{}'",
+            output_file_path.display()
+        )
+    })?;
 
     Ok(stats)
 }
@@ -295,6 +376,23 @@ mod tests {
         assert_eq!(
             paths(stats.sorted_files(true, Some(SortBy::Size))),
             ["README.md", "src/a.rs", "src/z.rs"]
+        );
+    }
+
+    #[test]
+    fn test_largest_contributor_does_not_depend_on_sort_order() {
+        let stats = ProcessingStats {
+            files: vec![file("a.txt", 1, 1), file("z.txt", 1024, 20)],
+            output_tokens: None,
+        };
+
+        assert_eq!(
+            stats.largest_contributor(false).unwrap().path,
+            PathBuf::from("z.txt")
+        );
+        assert_eq!(
+            stats.largest_contributor(true).unwrap().path,
+            PathBuf::from("z.txt")
         );
     }
 }

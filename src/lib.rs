@@ -1,5 +1,3 @@
-use std::fs;
-
 // Public modules that make up the library's functionality.
 pub mod cli;
 pub mod processor;
@@ -43,23 +41,19 @@ fn run_join(args: JoinArgs) -> anyhow::Result<()> {
         println!("Excluding patterns: {}", exclude_patterns.join(", "));
     }
 
-    // --- 2. Prepare the output file ---
-    if args.clear_file && args.output_file.exists() {
-        fs::remove_file(&args.output_file)?;
-        println!(
-            "Output file {} has been cleared.",
-            args.output_file.display()
-        );
-    }
+    // --- 2. Find all relevant files using the walker module ---
+    let files = walker::find_files(&args)?;
 
-    // --- 3. Find all relevant files using the walker module ---
-    // The walker runs in a background thread and sends file paths via a channel.
-    let receiver = walker::find_files(&args)?;
-
-    // --- 4. Process the files found by the walker ---
-    // The processor reads each file and appends its content to the output file.
+    // --- 3. Process the files found by the walker ---
+    // The processor reads each file and atomically publishes the output file.
     let collect_stats = args.stats || args.tokens;
-    let stats = processor::process_files(receiver, &args.output_file, collect_stats, args.tokens)?;
+    let stats = processor::process_files(
+        files,
+        &args.output_file,
+        args.clear_file,
+        collect_stats,
+        args.tokens,
+    )?;
 
     println!(
         "Files have been processed and written to {}",
@@ -81,7 +75,7 @@ mod tests {
     use assert_fs::TempDir;
     use assert_fs::prelude::*;
     use std::fs::{self};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     /// Test helper to create a standard `JoinArgs` struct with common defaults.
     fn get_test_args(input_folder: &Path, output_file: &Path) -> JoinArgs {
@@ -93,7 +87,7 @@ mod tests {
             clear_file: false,
             max_depth: None,
             hidden: false,
-            no_follow: true,
+            follow_links: false,
             stats: false,
             tokens: false,
             sort: None,
@@ -104,7 +98,11 @@ mod tests {
     fn run_join_and_read_output(args: JoinArgs) -> anyhow::Result<String> {
         let output_path = args.output_file.clone();
         run(Commands::Join(args))?;
-        Ok(fs::read_to_string(output_path).unwrap_or_default())
+        Ok(fs::read_to_string(output_path)?)
+    }
+
+    fn find_paths(args: &JoinArgs) -> anyhow::Result<Vec<PathBuf>> {
+        walker::find_files(args)?.collect()
     }
 
     /// Verifies that only files matching the include patterns are processed.
@@ -214,16 +212,19 @@ mod tests {
         fs::write(&output_file, "initial content")?;
         dir.child("input.txt").write_str("input")?;
 
-        let args = get_test_args(dir.path(), &output_file);
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.clear_file = true;
         let result = run_join_and_read_output(args)?;
 
         assert!(!result.contains("initial content"));
         assert!(result.contains("input.txt"));
+        assert!(!result.contains("output.txt"));
+        assert_eq!(result.matches("// FILE:").count(), 1);
 
         Ok(())
     }
 
-    /// Verifies that the `--clear-file` flag deletes existing content before writing.
+    /// Verifies that the `--clear-file` flag permits replacing existing content.
     #[test]
     fn test_clear_file_option() -> anyhow::Result<()> {
         let dir = TempDir::new()?;
@@ -397,8 +398,8 @@ mod tests {
         let mut args = get_test_args(dir.path(), &output_file);
         args.stats = true;
 
-        let receiver = walker::find_files(&args)?;
-        let stats = processor::process_files(receiver, &output_file, true, false)?;
+        let files = walker::find_files(&args)?;
+        let stats = processor::process_files(files, &output_file, false, true, false)?;
 
         assert_eq!(stats.files.len(), 2);
         let total_lines: usize = stats.files.iter().map(|f| f.lines).sum();
@@ -419,8 +420,8 @@ mod tests {
         let mut args = get_test_args(dir.path(), &output_file);
         args.tokens = true;
 
-        let receiver = walker::find_files(&args)?;
-        let stats = processor::process_files(receiver, &output_file, true, true)?;
+        let files = walker::find_files(&args)?;
+        let stats = processor::process_files(files, &output_file, false, true, true)?;
 
         assert_eq!(stats.files.len(), 1);
         let file = &stats.files[0];
@@ -441,11 +442,213 @@ mod tests {
         let output_file = dir.path().join("output.txt");
         let args = get_test_args(dir.path(), &output_file);
 
-        let receiver = walker::find_files(&args)?;
-        let stats = processor::process_files(receiver, &output_file, true, false)?;
+        let files = walker::find_files(&args)?;
+        let stats = processor::process_files(files, &output_file, false, true, false)?;
 
         assert_eq!(stats.files.len(), 1);
         assert!(stats.files[0].path.ends_with("valid.txt"));
+
+        Ok(())
+    }
+
+    /// Verifies that neither the default scan nor an include pattern can override `.gitignore`.
+    #[test]
+    fn test_gitignore_is_not_overridden_by_include_patterns() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        fs::create_dir(dir.path().join(".git"))?;
+        dir.child(".gitignore").write_str("credentials.json\n")?;
+        dir.child("credentials.json").write_str("secret")?;
+        dir.child("normal.json").write_str("{}")?;
+        dir.child("normal.txt").write_str("text")?;
+
+        let default_output = dir.path().join("default-output.txt");
+        let args = get_test_args(dir.path(), &default_output);
+        let result = run_join_and_read_output(args)?;
+        assert!(result.contains("normal.txt"));
+        assert!(!result.contains("credentials.json"));
+
+        let pattern_output = dir.path().join("pattern-output.txt");
+        let mut args = get_test_args(dir.path(), &pattern_output);
+        args.patterns = Some(vec!["*.json".to_string()]);
+        let result = run_join_and_read_output(args)?;
+        assert!(result.contains("normal.json"));
+        assert!(!result.contains("normal.txt"));
+        assert!(!result.contains("credentials.json"));
+
+        Ok(())
+    }
+
+    /// Verifies that an existing destination is not truncated unless replacement was requested.
+    #[test]
+    fn test_existing_output_requires_clear_file() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let output_file = dir.path().join("output.txt");
+        fs::write(&output_file, "keep me")?;
+        dir.child("input.txt").write_str("input")?;
+
+        let args = get_test_args(dir.path(), &output_file);
+        let error = run(Commands::Join(args)).unwrap_err();
+
+        assert!(error.to_string().contains("already exists"));
+        assert_eq!(fs::read_to_string(&output_file)?, "keep me");
+
+        Ok(())
+    }
+
+    /// Verifies that a pattern error cannot destroy the last good output file.
+    #[test]
+    fn test_invalid_pattern_leaves_existing_output_unchanged() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let output_file = dir.path().join("output.txt");
+        fs::write(&output_file, "previous good output")?;
+        dir.child("input.txt").write_str("input")?;
+
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.clear_file = true;
+        args.patterns = Some(vec!["[".to_string()]);
+
+        assert!(run(Commands::Join(args)).is_err());
+        assert_eq!(fs::read_to_string(&output_file)?, "previous good output");
+
+        Ok(())
+    }
+
+    /// Verifies that a symbolic link cannot be used as the output destination.
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_output_is_rejected() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let precious = dir.path().join("precious.txt");
+        let output_file = dir.path().join("output.txt");
+        fs::write(&precious, "precious")?;
+        dir.child("input.txt").write_str("input")?;
+        std::os::unix::fs::symlink(&precious, &output_file)?;
+
+        let mut args = get_test_args(dir.path(), &output_file);
+        args.clear_file = true;
+
+        assert!(run(Commands::Join(args)).is_err());
+        assert_eq!(fs::read_to_string(&precious)?, "precious");
+
+        Ok(())
+    }
+
+    /// Verifies that a missing input folder fails instead of producing empty output.
+    #[test]
+    fn test_missing_input_folder_fails() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let missing_input = dir.path().join("missing");
+        let output_file = dir.path().join("output.txt");
+        let args = get_test_args(&missing_input, &output_file);
+
+        assert!(run(Commands::Join(args)).is_err());
+        assert!(!output_file.exists());
+
+        Ok(())
+    }
+
+    /// Verifies that a selected file which cannot be read fails without publishing output.
+    #[test]
+    fn test_missing_selected_file_fails_without_publishing_output() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let missing_file = dir.path().join("missing.txt");
+        let output_file = dir.path().join("output.txt");
+        let files: Vec<anyhow::Result<PathBuf>> = vec![Ok(missing_file)];
+
+        assert!(processor::process_files(files, &output_file, false, false, false).is_err());
+        assert!(!output_file.exists());
+
+        Ok(())
+    }
+
+    /// Verifies that a failed run does not replace the previous good output file.
+    #[test]
+    fn test_read_failure_preserves_previous_output() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let valid_file = dir.path().join("valid.txt");
+        let missing_file = dir.path().join("missing.txt");
+        let output_file = dir.path().join("output.txt");
+        fs::write(&valid_file, "valid")?;
+        fs::write(&output_file, "previous good output")?;
+        let files: Vec<anyhow::Result<PathBuf>> = vec![Ok(valid_file), Ok(missing_file)];
+
+        assert!(processor::process_files(files, &output_file, true, false, false).is_err());
+        assert_eq!(fs::read_to_string(&output_file)?, "previous good output");
+
+        Ok(())
+    }
+
+    /// Verifies that one non-UTF-8 input does not spoil the generated text bundle.
+    #[test]
+    fn test_non_utf8_file_is_skipped() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("valid.txt").write_str("valid\n")?;
+        dir.child("latin1.txt")
+            .write_binary(&[b'c', b'a', b'f', 0xe9])?;
+
+        let output_file = dir.path().join("output.txt");
+        let args = get_test_args(dir.path(), &output_file);
+        let files = walker::find_files(&args)?;
+        let stats = processor::process_files(files, &output_file, false, true, true)?;
+        let result = fs::read_to_string(&output_file)?;
+
+        assert_eq!(stats.files.len(), 1);
+        assert!(stats.output_tokens.is_some());
+        assert!(result.contains("valid.txt"));
+        assert!(!result.contains("latin1.txt"));
+
+        Ok(())
+    }
+
+    /// Verifies that links are skipped by default and traversed only with `--follow-links`.
+    #[cfg(unix)]
+    #[test]
+    fn test_symbolic_links_require_follow_links() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let input = dir.path().join("input");
+        let linked_directory = dir.path().join("linked-directory");
+        fs::create_dir(&input)?;
+        fs::create_dir(&linked_directory)?;
+        fs::write(dir.path().join("outside.txt"), "outside file")?;
+        fs::write(
+            linked_directory.join("inside-linked-dir.txt"),
+            "inside linked dir",
+        )?;
+        std::os::unix::fs::symlink("../outside.txt", input.join("file-link.txt"))?;
+        std::os::unix::fs::symlink("../linked-directory", input.join("directory-link"))?;
+
+        let default_output = dir.path().join("default-output.txt");
+        let args = get_test_args(&input, &default_output);
+        let result = run_join_and_read_output(args)?;
+        assert!(!result.contains("outside file"));
+        assert!(!result.contains("inside linked dir"));
+
+        let follow_output = dir.path().join("follow-output.txt");
+        let mut args = get_test_args(&input, &follow_output);
+        args.follow_links = true;
+        let result = run_join_and_read_output(args)?;
+        assert!(result.contains("outside file"));
+        assert!(result.contains("inside linked dir"));
+
+        Ok(())
+    }
+
+    /// Verifies that a named pipe is not treated as an input file.
+    #[cfg(unix)]
+    #[test]
+    fn test_named_pipe_is_not_selected() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        dir.child("real.txt").write_str("real")?;
+        let pipe = dir.path().join("pipe.txt");
+        let status = std::process::Command::new("mkfifo").arg(&pipe).status()?;
+        assert!(status.success());
+
+        let output_file = dir.path().join("output.txt");
+        let args = get_test_args(dir.path(), &output_file);
+        let paths = find_paths(&args)?;
+
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("real.txt"));
 
         Ok(())
     }

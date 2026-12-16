@@ -82,8 +82,13 @@ main() {
     trap 'rm -rf "$TMP_DIR"' EXIT
 
     echo "Downloading from: $DOWNLOAD_URL"
-    curl -L --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/$BINARY_NAME"
+    curl --fail --location --show-error --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/$BINARY_NAME"
     chmod +x "$TMP_DIR/$BINARY_NAME"
+
+    if ! "$TMP_DIR/$BINARY_NAME" --version >/dev/null; then
+        echo "Error: Downloaded binary failed to run." >&2
+        exit 1
+    fi
 
     # Determine installation directory
     INSTALL_DIR=$(find_install_dir)
