@@ -55,21 +55,35 @@ impl ProcessingStats {
         let total_bytes: usize = files.iter().map(|f| f.bytes).sum();
         let total_tokens: usize = files.iter().map(|f| f.tokens.unwrap_or(0)).sum();
 
+        let path_width = files
+            .iter()
+            .map(|f| f.path.display().to_string().chars().count())
+            .max()
+            .unwrap_or(0)
+            .max("File".len())
+            .max("TOTAL".len());
+        // Column widths after the path: Lines, Tokens/Size, Size/Tokens %, separated by single spaces.
+        let table_width = if show_tokens {
+            path_width + 42
+        } else {
+            path_width + 31
+        };
+
         println!();
         println!("Context statistics");
-        println!("{}", "-".repeat(90));
+        println!("{}", "-".repeat(table_width));
         if show_tokens {
             println!(
-                "{:<45} {:>8} {:>10} {:>10} {:>10}",
+                "{:<path_width$} {:>8} {:>10} {:>10} {:>10}",
                 "File", "Lines", "Tokens", "Size", "Tokens %"
             );
         } else {
             println!(
-                "{:<45} {:>8} {:>10} {:>10}",
+                "{:<path_width$} {:>8} {:>10} {:>10}",
                 "File", "Lines", "Size", "Size %"
             );
         }
-        println!("{}", "-".repeat(90));
+        println!("{}", "-".repeat(table_width));
 
         for file in &files {
             let path = file.path.display();
@@ -78,22 +92,22 @@ impl ProcessingStats {
                 let tokens = file.tokens.unwrap_or(0);
                 let percentage = percentage(tokens, total_tokens);
                 println!(
-                    "{:<45} {:>8} {:>10} {:>10} {:>9.1}%",
+                    "{:<path_width$} {:>8} {:>10} {:>10} {:>9.1}%",
                     path, file.lines, tokens, size, percentage
                 );
             } else {
                 let percentage = percentage(file.bytes, total_bytes);
                 println!(
-                    "{:<45} {:>8} {:>10} {:>9.1}%",
+                    "{:<path_width$} {:>8} {:>10} {:>9.1}%",
                     path, file.lines, size, percentage
                 );
             }
         }
 
-        println!("{}", "-".repeat(90));
+        println!("{}", "-".repeat(table_width));
         if show_tokens {
             println!(
-                "{:<45} {:>8} {:>10} {:>10} {:>9}",
+                "{:<path_width$} {:>8} {:>10} {:>10} {:>9}",
                 "TOTAL",
                 total_lines,
                 total_tokens,
@@ -102,10 +116,11 @@ impl ProcessingStats {
             );
         } else {
             println!(
-                "{:<45} {:>8} {:>10}",
+                "{:<path_width$} {:>8} {:>10} {:>9}",
                 "TOTAL",
                 total_lines,
-                format_size(total_bytes)
+                format_size(total_bytes),
+                "100%"
             );
         }
         println!();
